@@ -1,28 +1,31 @@
 import {
-  PeerConnection,
   Audio,
-  Video,
-  PacingHandler,
-  RtpPacketizer,
+  AV1RtpPacketizer,
   H264RtpPacketizer,
   H265RtpPacketizer,
-  AV1RtpPacketizer,
-  RtpPacketizationConfig,
+  PacingHandler,
+  PeerConnection,
   RtcpNackResponder,
   RtcpSrReporter,
+  RtpPacketizationConfig,
+  RtpPacketizer,
   type Track,
+  Video,
+  VP8RtpPacketizer,
+  VP9RtpPacketizer,
 } from "@lng2004/node-datachannel";
 import { Codec, MediaType } from "@snazzah/davey";
-import { CodecPayloadType } from "./CodecPayloadType.js";
 import { normalizeVideoCodec, type SupportedVideoCodec } from "../../utils.js";
 import {
-  splitNalu,
   H264Helpers,
   H264NalUnitTypes,
+  splitNalu,
   startCode3,
 } from "../processing/AnnexBHelper.js";
 import { rewriteSPSVUI } from "../processing/SPSVUIRewriter.js";
 import type { BaseMediaConnection } from "./BaseMediaConnection.js";
+import { BitrateCalculator } from "./BitrateCalculator.js";
+import { CodecPayloadType } from "./CodecPayloadType.js";
 
 export class WebRtcConnWrapper {
   private _mediaConn: BaseMediaConnection;
@@ -34,7 +37,9 @@ export class WebRtcConnWrapper {
   private _videoTrack?: Track;
   private _audioPacketizer?: RtpPacketizer;
   private _videoPacketizer?: RtpPacketizer;
+  private _videoPacer?: PacingHandler;
   private _videoCodec?: SupportedVideoCodec;
+  private _bitrateCalculator = new BitrateCalculator(250);
 
   constructor(mediaConn: BaseMediaConnection) {
     this._mediaConn = mediaConn;
@@ -115,6 +120,9 @@ export class WebRtcConnWrapper {
   public sendVideoFrame(frame: Buffer, frametime: number) {
     if (!this.ready) return;
     if (!this._videoPacketizer) return;
+    this._videoPacer?.setBitrate(
+      Math.max(1000000, this._bitrateCalculator.addSample(frame.length) * 1.25),
+    );
     const { rtpConfig } = this._videoPacketizer;
     const { clockRate } = rtpConfig;
     if (this._videoCodec === "H264") {
@@ -161,6 +169,15 @@ export class WebRtcConnWrapper {
   public setPacketizer(videoCodec: string): void {
     if (!this.mediaConnection.webRtcParams)
       throw new Error("WebRTC connection not ready");
+    // Keep the existing packetizers when the next input of a stream session
+    // uses the same codec, so RTP sequence numbers and timestamps continue
+    // instead of jumping, which receivers can treat as a broken stream.
+    if (
+      this._audioPacketizer &&
+      this._videoPacketizer &&
+      this._videoCodec === normalizeVideoCodec(videoCodec)
+    )
+      return;
     const { audioSsrc, videoSsrc } = this.mediaConnection.webRtcParams;
     const rtpConfigAudio = new RtpPacketizationConfig(
       audioSsrc,
@@ -198,6 +215,12 @@ export class WebRtcConnWrapper {
           rtpConfigVideo,
         );
         break;
+      case "VP8":
+        this._videoPacketizer = new VP8RtpPacketizer(rtpConfigVideo);
+        break;
+      case "VP9":
+        this._videoPacketizer = new VP9RtpPacketizer(rtpConfigVideo);
+        break;
       case "AV1":
         this._videoPacketizer = new AV1RtpPacketizer("Obu", rtpConfigVideo);
         break;
@@ -206,8 +229,8 @@ export class WebRtcConnWrapper {
     }
     this._videoPacketizer.addToChain(new RtcpSrReporter(rtpConfigVideo));
     this._videoPacketizer.addToChain(new RtcpNackResponder());
-    this._videoPacketizer.addToChain(new PacingHandler(25 * 1000 * 1000, 1));
-
+    this._videoPacer = new PacingHandler(10 * 1000 * 1000, 2);
+    this._videoPacketizer.addToChain(this._videoPacer);
     this._setMediaHandler();
   }
 }

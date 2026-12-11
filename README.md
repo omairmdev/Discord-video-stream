@@ -2,6 +2,17 @@
 
 [![pkg.pr.new](https://pkg.pr.new/badge/Discord-RE/Discord-video-stream)](https://pkg.pr.new/~/Discord-RE/Discord-video-stream)
 
+## About this fork (`@mairee/discord-video-stream`)
+
+Based on upstream [v7.0.0](https://github.com/Discord-RE/Discord-video-stream/releases/tag/v7.0.0) with these additions:
+
+- `startStreamSession(streamer, { type })` and `playStream2(input, conn, options, signal)`: play several inputs one after another on the same Go-Live, so viewers stay connected while you seek, switch tracks or show a pause frame. Backport of upstream PR #243. `playStream()` keeps its old behaviour.
+- The RTP packetizers are kept when the next input uses the same video codec, so sequence numbers and timestamps continue.
+- `prepareStream` options `audioStreamIndex` (which audio stream to play, 0 = first) and `videoFilters` (extra ffmpeg video filters placed before scaling, for example `subtitles=...` to burn in subtitles).
+- Dependency pins so `pnpm audit` reports no known vulnerabilities (node-av ^6.2.0, sharp ^0.35.5, cross-spawn ^7.1.1, ws ^8.23.0).
+
+Run the tests with `pnpm test` (needs `ffmpeg` with libx264, libopus, libass and libzmq on `PATH`; no Discord account).
+
 Fork: [Discord-video-experiment](https://github.com/mrjvs/Discord-video-experiment)
 
 > [!CAUTION]
@@ -69,11 +80,11 @@ For full functionality, this library requires an FFmpeg build with `libzmq` enab
 
 ## Usage
 
-Install the package, alongside its peer-dependency discord.js-selfbot-v13:
+Install the package, alongside its peer-dependency @lng2004/discord.js-selfbot-v13:
 
 ```
 npm install @dank074/discord-video-stream@latest
-npm install discord.js-selfbot-v13@latest
+npm install @lng2004/discord.js-selfbot-v13@latest
 ```
 
 > [!IMPORTANT]
@@ -82,7 +93,7 @@ npm install discord.js-selfbot-v13@latest
 Create a new Streamer, and pass it a selfbot Client
 
 ```typescript
-import { Client } from "discord.js-selfbot-v13";
+import { Client } from "@lng2004/discord.js-selfbot-v13";
 import { Streamer } from '@dank074/discord-video-stream';
 
 const streamer = new Streamer(new Client());
