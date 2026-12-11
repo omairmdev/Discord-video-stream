@@ -169,6 +169,15 @@ export class WebRtcConnWrapper {
   public setPacketizer(videoCodec: string): void {
     if (!this.mediaConnection.webRtcParams)
       throw new Error("WebRTC connection not ready");
+    // Keep the existing packetizers when the next input of a stream session
+    // uses the same codec, so RTP sequence numbers and timestamps continue
+    // instead of jumping, which receivers can treat as a broken stream.
+    if (
+      this._audioPacketizer &&
+      this._videoPacketizer &&
+      this._videoCodec === normalizeVideoCodec(videoCodec)
+    )
+      return;
     const { audioSsrc, videoSsrc } = this.mediaConnection.webRtcParams;
     const rtpConfigAudio = new RtpPacketizationConfig(
       audioSsrc,
