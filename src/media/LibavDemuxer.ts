@@ -1,16 +1,16 @@
-import pDebounce from "p-debounce";
+import { randomUUID } from "node:crypto";
+import type { Readable } from "node:stream";
+import { PassThrough } from "node:stream";
+import { Log } from "debug-level";
+import type { CodecParameters, Packet } from "node-av";
 import {
+  avGetCodecName,
   BitStreamFilterAPI,
   Demuxer,
-  avGetCodecName,
   type Stream,
 } from "node-av";
-import { Log } from "debug-level";
-import { randomUUID } from "node:crypto";
+import pDebounce from "p-debounce";
 import { AVCodecID } from "./LibavCodecId.js";
-import { PassThrough } from "node:stream";
-import type { CodecParameters, Packet } from "node-av";
-import type { Readable } from "node:stream";
 
 type MediaStreamInfoCommon = {
   index: number;
@@ -94,13 +94,9 @@ function parseOpusPacketDuration(frame: Uint8Array) {
 
 type DemuxerOptions = {
   format: "matroska" | "nut";
-  audioStreamIndex?: number; // Audio stream index to select (0-based among audio streams)
 };
 
-export async function demux(
-  input: Readable,
-  { format, audioStreamIndex }: DemuxerOptions,
-) {
+export async function demux(input: Readable, { format }: DemuxerOptions) {
   const loggerFormat = new Log("demux:format");
   const loggerFrameCommon = new Log("demux:frame:common");
   const loggerFrameVideo = new Log("demux:frame:video");
@@ -122,45 +118,11 @@ export async function demux(
     aPipe.off("drain", readFrame);
     vPipe.end();
     aPipe.end();
-    vbsf.forEach((e) => {
-      e.close();
-    });
+    for (const el of vbsf) el.close();
   };
 
   const vStream = demuxer.video();
-  let aStream: Stream | null = null;
-
-  if (audioStreamIndex !== undefined) {
-    // Select specific audio stream by index
-    const streams = demuxer.streams;
-    const audioStreams: Stream[] = [];
-    for (const stream of streams) {
-      if (stream.codecpar.codecType === 1) {
-        // AVMEDIA_TYPE_AUDIO = 1
-        audioStreams.push(stream);
-      }
-    }
-    if (audioStreamIndex >= 0 && audioStreamIndex < audioStreams.length) {
-      aStream = audioStreams[audioStreamIndex];
-      if (aStream) {
-        loggerFormat.info(
-          { index: audioStreamIndex, streamIndex: aStream.index },
-          `Selecting audio stream by index`,
-        );
-      }
-    } else {
-      loggerFormat.warn(
-        {
-          requestedIndex: audioStreamIndex,
-          availableCount: audioStreams.length,
-        },
-        `Invalid audio stream index, falling back to default`,
-      );
-      aStream = demuxer.audio() ?? null;
-    }
-  } else {
-    aStream = demuxer.audio() ?? null;
-  }
+  const aStream = demuxer.audio();
 
   let vInfo: VideoStreamInfo | undefined;
   let aInfo: AudioStreamInfo | undefined;
@@ -211,12 +173,12 @@ export async function demux(
       }
     } catch (e) {
       cleanup();
-      throw new Error(`Failed to construct bitstream filterchain`, {
+      throw new Error("Failed to construct bitstream filterchain", {
         cause: (e as Error).cause,
       });
     }
 
-    const codecpar = vbsf.at(-1)?.outputCodecParameters ?? vStream.codecpar;
+    const codecpar = vStream.codecpar;
     vInfo = {
       index: vStream.index,
       codec: codecId,
@@ -286,7 +248,8 @@ export async function demux(
           }
           cleanup();
           return;
-        } else if (inPacket) {
+        }
+        if (inPacket) {
           const streamIndex = inPacket.streamIndex;
           if (vInfo && vInfo.index === streamIndex) {
             loggerFrameVideo.trace("Received a video packet");

@@ -1,31 +1,30 @@
-name: Publish to npm
-
-on:
-  push:
-    branches:
-      - master # Change this if your default branch has a different name
-  workflow_dispatch: # Allows manual triggering
+name: Publish pkg.pr.new
+on: [push, pull_request]
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Use Node.js 22
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      
+      - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: "https://registry.npmjs.org/"
+          cache: "pnpm"
 
       - name: Install dependencies
-        run: npm i
+        run: pnpm install
 
-      - name: Build package
-        run: npm run build
+      - name: Build
+        run: pnpm build
 
-      - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish
+        run: pnpm exec pkg-pr-new publish --no-compact

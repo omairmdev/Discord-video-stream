@@ -1,23 +1,22 @@
-import pDebounce from "p-debounce";
-import sharp from "sharp";
+import { PassThrough, type Readable } from "node:stream";
 import Log from "debug-level";
 import { FFmpegCommand } from "fluent-ffmpeg-simplified";
-import { type Packet, AV_PKT_FLAG_KEY } from "node-av";
-import { PassThrough, type Readable } from "node:stream";
-import { demux } from "./LibavDemuxer.js";
-import { VideoStream } from "./VideoStream.js";
-import { AudioStream } from "./AudioStream.js";
+import { AV_PKT_FLAG_KEY, type Packet } from "node-av";
+import pDebounce from "p-debounce";
+import sharp from "sharp";
+import type { Request } from "zeromq";
+import type { Streamer } from "../client/index.js";
+import type { WebRtcConnWrapper } from "../client/voice/WebRtcWrapper.js";
+import type { SupportedVideoCodec } from "../utils.js";
 import { isBun, isDeno, isFiniteNonZero } from "../utils.js";
+import { AudioStream } from "./AudioStream.js";
+import type { EncoderSettingsGetter } from "./encoders/index.js";
+import { Encoders } from "./encoders/index.js";
 import { AVCodecID } from "./LibavCodecId.js";
 import { createDecoder } from "./LibavDecoder.js";
-import { Encoders } from "./encoders/index.js";
-
-import type { Request } from "zeromq";
-import type { SupportedVideoCodec } from "../utils.js";
-import type { Streamer } from "../client/index.js";
-import type { EncoderSettingsGetter } from "./encoders/index.js";
 import type { VideoStreamInfo } from "./LibavDemuxer.js";
-import type { WebRtcConnWrapper } from "../client/voice/WebRtcWrapper.js";
+import { demux } from "./LibavDemuxer.js";
+import { VideoStream } from "./VideoStream.js";
 
 export type PrepareStreamOptions = {
   /**
@@ -94,6 +93,21 @@ export type PrepareStreamOptions = {
   customHeaders: Record<string, string>;
 
   /**
+   * Index of the audio stream to play, counted among the input's audio
+   * streams (0 = first audio stream). Ignored when `includeAudio` is false.
+   */
+  audioStreamIndex: number;
+
+  /**
+   * Extra video filters, applied before scaling (for example `subtitles=...`
+   * to burn in subtitles). Ignored when `noTranscoding` is enabled.
+   *
+   * The values are passed to ffmpeg's filter graph as-is: escape or avoid
+   * special characters (`:`, `,`, `'`, `\\`, `[`, `]`, `;`) in any file path.
+   */
+  videoFilters: string[];
+
+  /**
    * Custom input options to pass directly to ffmpeg
    * These will be added to the command before other options
    */
@@ -104,12 +118,6 @@ export type PrepareStreamOptions = {
    * These will be added to the command after other options
    */
   customFfmpegFlags: string[];
-
-  /**
-   * Audio stream index to select (0-based among audio streams)
-   * If not specified, the first audio stream will be used
-   */
-  audioStreamIndex?: number;
 
   /**
    * FFmpeg log level
@@ -159,9 +167,10 @@ export function prepareStream(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.3",
       Connection: "keep-alive",
     },
+    audioStreamIndex: 0,
+    videoFilters: [],
     customInputOptions: [],
     customFfmpegFlags: [],
-    audioStreamIndex: undefined,
     logLevel: "verbose",
   } satisfies PrepareStreamOptions;
 
@@ -214,13 +223,19 @@ export function prepareStream(
         ...opts.customHeaders,
       },
 
+      audioStreamIndex:
+        Number.isInteger(opts.audioStreamIndex) &&
+        (opts.audioStreamIndex as number) >= 0
+          ? (opts.audioStreamIndex as number)
+          : defaultOptions.audioStreamIndex,
+
+      videoFilters: opts.videoFilters ?? defaultOptions.videoFilters,
+
       customInputOptions:
         opts.customInputOptions ?? defaultOptions.customInputOptions,
 
       customFfmpegFlags:
         opts.customFfmpegFlags ?? defaultOptions.customFfmpegFlags,
-      audioStreamIndex:
-        opts.audioStreamIndex ?? defaultOptions.audioStreamIndex,
 
       logLevel: opts.logLevel ?? defaultOptions.logLevel,
     } satisfies PrepareStreamOptions;
@@ -272,9 +287,11 @@ export function prepareStream(
   if (isHttpUrl) {
     command.inputOptions(
       "-headers",
-      Object.entries(customHeaders)
-        .map(([k, v]) => `${k}: ${v}`)
-        .join("\r\n"),
+      "'" +
+        Object.entries(customHeaders)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\r\n") +
+        "'",
     );
     if (!isHls) {
       command.inputOptions([
@@ -309,6 +326,8 @@ export function prepareStream(
   if (noTranscoding) {
     command.videoCodec("copy");
   } else {
+    if (mergedOptions.videoFilters.length > 0)
+      command.videoFilters(mergedOptions.videoFilters);
     command.videoFilters(`scale=${width}:${height}`);
 
     if (frameRate) command.fps(frameRate);
@@ -342,11 +361,7 @@ export function prepareStream(
   const { includeAudio, bitrateAudio, audioStreamIndex } = mergedOptions;
   if (includeAudio)
     command
-      .outputOptions(
-        audioStreamIndex !== undefined
-          ? `-map 0:a:${audioStreamIndex}`
-          : "-map 0:a:0?",
-      )
+      .outputOptions(`-map 0:a:${audioStreamIndex}?`)
       .audioChannels(2)
       /*
        * I don't have much surround sound material to test this with,
@@ -425,12 +440,19 @@ export function prepareStream(
   };
 }
 
-export type PlayStreamOptions = {
+export type StartStreamSessionOptions = {
   /**
    * Set stream type as "Go Live" or camera stream
    */
   type: "go-live" | "camera";
+};
 
+export type StreamSession = {
+  conn: WebRtcConnWrapper;
+  stopStream: () => void;
+};
+
+export type PlayStreamOptions = {
   /**
    * Set format of the stream
    */
@@ -468,40 +490,71 @@ export type PlayStreamOptions = {
    * Enable stream preview from input stream (experimental)
    */
   streamPreview: boolean;
-
-  /**
-   * Audio stream index to select (0-based among audio streams)
-   * If not specified, the first audio stream will be used
-   */
-  audioStreamIndex?: number;
 };
 
-export async function playStream(
-  input: Readable,
+/**
+ * Start a stream (Go Live or camera) without playing anything yet.
+ *
+ * Several inputs can then be played one after another with
+ * {@link playStream2} on the same session, so viewers stay connected between
+ * them. Call `stopStream()` when done.
+ *
+ * Backport of Discord-RE/Discord-video-stream#243.
+ */
+export async function startStreamSession(
   streamer: Streamer,
+  options: Partial<StartStreamSessionOptions> = {},
+): Promise<StreamSession> {
+  if (!streamer.voiceConnection)
+    throw new Error("Bot is not connected to a voice channel");
+  const type = options.type ?? "go-live";
+  let stop: () => void;
+  let conn: WebRtcConnWrapper;
+  if (type === "go-live") {
+    conn = await streamer.createStream();
+    stop = () => streamer.stopStream();
+  } else {
+    conn = streamer.voiceConnection.webRtcConn;
+    streamer.signalVideo(true);
+    stop = () => streamer.signalVideo(false);
+  }
+  let stopped = false;
+  return {
+    conn,
+    stopStream: () => {
+      if (stopped) return;
+      stopped = true;
+      conn.mediaConnection.setSpeaking(false);
+      conn.mediaConnection.setVideoAttributes(false);
+      stop();
+    },
+  };
+}
+
+/**
+ * Play one input on an existing stream session. The session stays open when
+ * the input ends or `cancelSignal` aborts.
+ */
+export async function playStream2(
+  input: Readable,
+  conn: WebRtcConnWrapper,
   options: Partial<PlayStreamOptions> = {},
   cancelSignal?: AbortSignal,
 ) {
   const logger = new Log("playStream");
   cancelSignal?.throwIfAborted();
-  if (!streamer.voiceConnection)
-    throw new Error("Bot is not connected to a voice channel");
 
   const defaultOptions = {
-    type: "go-live",
     format: "nut",
     width: (video) => video.width,
     height: (video) => video.height,
     frameRate: (video) => video.framerate_num / video.framerate_den,
     readrateInitialBurst: undefined,
     streamPreview: false,
-    audioStreamIndex: undefined,
   } satisfies PlayStreamOptions;
 
   function mergeOptions(opts: Partial<PlayStreamOptions>) {
     return {
-      type: opts.type ?? defaultOptions.type,
-
       format: opts.format ?? defaultOptions.format,
 
       width:
@@ -529,9 +582,6 @@ export async function playStream(
           : defaultOptions.readrateInitialBurst,
 
       streamPreview: opts.streamPreview ?? defaultOptions.streamPreview,
-
-      audioStreamIndex:
-        opts.audioStreamIndex ?? defaultOptions.audioStreamIndex,
     } satisfies PlayStreamOptions;
   }
 
@@ -541,7 +591,6 @@ export async function playStream(
   logger.debug("Initializing demuxer");
   const { video, audio } = await demux(input, {
     format: mergedOptions.format,
-    audioStreamIndex: mergedOptions.audioStreamIndex,
   });
   cancelSignal?.throwIfAborted();
 
@@ -556,16 +605,6 @@ export async function playStream(
     [AVCodecID.AV_CODEC_ID_AV1]: "AV1",
   };
 
-  let conn: WebRtcConnWrapper;
-  let stopStream: () => unknown;
-  if (mergedOptions.type === "go-live") {
-    conn = await streamer.createStream();
-    stopStream = () => streamer.stopStream();
-  } else {
-    conn = streamer.voiceConnection.webRtcConn;
-    streamer.signalVideo(true);
-    stopStream = () => streamer.signalVideo(false);
-  }
   conn.setPacketizer(videoCodecMap[video.codec]);
   conn.mediaConnection.setSpeaking(true);
   const { width, height, frameRate } = mergedOptions;
@@ -597,7 +636,7 @@ export async function playStream(
       vStream.on("pts", stopBurst);
     }
   }
-  if (mergedOptions.streamPreview && mergedOptions.type === "go-live") {
+  if (mergedOptions.streamPreview) {
     (async () => {
       const logger = new Log("playStream:preview");
       logger.debug("Initializing decoder for stream preview");
@@ -636,11 +675,12 @@ export async function playStream(
           .resize(1024, 576, { fit: "inside" })
           .jpeg()
           .toBuffer()
+          .then((image) =>
+            conn.mediaConnection.streamer.setStreamPreview(image),
+          )
           .catch(() => {})
           .finally(() => {
-            frames.forEach((frame) => {
-              frame.free();
-            });
+            for (const frame of frames) frame.free();
           });
       });
       video.stream.on("data", updatePreview);
@@ -648,11 +688,6 @@ export async function playStream(
     })();
   }
   const promise = new Promise<void>((resolve, reject) => {
-    cleanupFuncs.push(() => {
-      stopStream();
-      conn.mediaConnection.setSpeaking(false);
-      conn.mediaConnection.setVideoAttributes(false);
-    });
     let cleanedUp = false;
     const cleanup = () => {
       if (cleanedUp) return;
@@ -675,4 +710,20 @@ export async function playStream(
   });
   promise.catch(() => {});
   return promise;
+}
+
+/**
+ * Start a stream session, play one input on it, then stop the session.
+ */
+export async function playStream(
+  input: Readable,
+  streamer: Streamer,
+  options: Partial<PlayStreamOptions & StartStreamSessionOptions> = {},
+  cancelSignal?: AbortSignal,
+) {
+  cancelSignal?.throwIfAborted();
+  const { conn, stopStream } = await startStreamSession(streamer, options);
+  return playStream2(input, conn, options, cancelSignal).finally(() =>
+    stopStream(),
+  );
 }

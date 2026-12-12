@@ -1,48 +1,24 @@
 import { EventEmitter } from "node:events";
-import { VoiceConnection } from "./voice/VoiceConnection.js";
-import { StreamConnection } from "./voice/StreamConnection.js";
-import { GatewayOpCodes } from "./GatewayOpCodes.js";
 import type {
   Client,
   DMChannel,
   GroupDMChannel,
   VoiceBasedChannel,
-} from "discord.js-selfbot-v13";
-import type { GatewayEvent, GatewayEventMap } from "./GatewayEvents.js";
-import type { WebRtcConnWrapper } from "./voice/WebRtcWrapper.js";
+} from "@lng2004/discord.js-selfbot-v13";
 import { generateStreamKey, parseStreamKey } from "../utils.js";
-
-type EmitterEvents = {
-  [K in GatewayEvent["t"]]: (
-    data: Extract<GatewayEvent, { t: K }>["d"],
-  ) => void;
-};
-
-export type StreamerOptions = {
-  /**
-   * Force the use of ChaCha20 encryption. Faster on CPUs without AES-NI
-   */
-  forceChacha20Encryption: boolean;
-  /**
-   * Enable RTCP Sender Report for synchronization
-   */
-  rtcpSenderReportEnabled: boolean;
-};
+import type { GatewayEvent, GatewayEventMap } from "./GatewayEvents.js";
+import { GatewayOpCodes } from "./GatewayOpCodes.js";
+import { StreamConnection } from "./voice/StreamConnection.js";
+import { VoiceConnection } from "./voice/VoiceConnection.js";
+import type { WebRtcConnWrapper } from "./voice/WebRtcWrapper.js";
 
 export class Streamer {
   private _voiceConnection?: VoiceConnection;
   private _client: Client;
-  private _opts: StreamerOptions;
-  private _gatewayEmitter =
-    new EventEmitter() as TypedEmitter.default<EmitterEvents>;
+  private _gatewayEmitter = new EventEmitter<GatewayEventMap>();
 
-  constructor(client: Client, opts?: Partial<StreamerOptions>) {
+  constructor(client: Client) {
     this._client = client;
-    this._opts = {
-      forceChacha20Encryption: false,
-      rtcpSenderReportEnabled: true,
-      ...opts,
-    };
 
     //listen for messages
     this.client.on("raw", (packet: GatewayEvent) => {
@@ -55,8 +31,8 @@ export class Streamer {
     return this._client;
   }
 
-  public get opts(): StreamerOptions {
-    return this._opts;
+  public get opts() {
+    return {};
   }
 
   public get voiceConnection(): VoiceConnection | undefined {
@@ -70,8 +46,33 @@ export class Streamer {
     });
   }
 
-  public joinVoice(guild_id: string, channel_id: string): Promise<MediaUdp> {
-    return new Promise<MediaUdp>((resolve, reject) => {
+  public joinVoiceChannel(
+    channel: DMChannel | GroupDMChannel | VoiceBasedChannel,
+  ): Promise<WebRtcConnWrapper> {
+    let guildId: string | null = null;
+
+    if (
+      channel.type === "GUILD_STAGE_VOICE" ||
+      channel.type === "GUILD_VOICE"
+    ) {
+      guildId = channel.guildId;
+    }
+
+    return this.joinVoice(guildId, channel.id);
+  }
+
+  /**
+   * Joins a voice channel and returns a WebRtcConnWrapper object.
+   * @param guild_id the guild id of the voice channel. If null, it will join a DM voice channel.
+   * @param channel_id the channel id of the voice channel
+   * @returns the WebRtcConnWrapper object
+   * @throws Error if the client is not logged in
+   */
+  public joinVoice(
+    guild_id: string | null,
+    channel_id: string,
+  ): Promise<WebRtcConnWrapper> {
+    return new Promise<WebRtcConnWrapper>((resolve, reject) => {
       if (!this.client.user) {
         reject("Client not logged in");
         return;
@@ -82,8 +83,8 @@ export class Streamer {
         guild_id,
         user_id,
         channel_id,
-        (udp) => {
-          resolve(udp);
+        (conn) => {
+          resolve(conn);
         },
       );
       this._voiceConnection = voiceConn;
@@ -93,14 +94,18 @@ export class Streamer {
       });
       this._gatewayEmitter.on("VOICE_SERVER_UPDATE", (d) => {
         if (guild_id !== d.guild_id) return;
+
+        // channel_id is not set for guild voice calls
+        if (d.channel_id && channel_id !== d.channel_id) return;
+
         voiceConn.setTokens(d.endpoint, d.token);
       });
       this.signalVideo(false);
     });
   }
 
-  public createStream(): Promise<MediaUdp> {
-    return new Promise<MediaUdp>((resolve, reject) => {
+  public createStream(): Promise<WebRtcConnWrapper> {
+    return new Promise<WebRtcConnWrapper>((resolve, reject) => {
       if (!this.client.user) {
         reject("Client not logged in");
         return;
@@ -124,13 +129,13 @@ export class Streamer {
         clientGuildId,
         clientUserId,
         clientChannelId,
-        (udp) => {
-          resolve(udp);
+        (conn) => {
+          resolve(conn);
         },
       );
       this.voiceConnection.streamConnection = streamConn;
       this._gatewayEmitter.on("STREAM_CREATE", (d) => {
-        const [type, guildId, channelId, userId] = d.stream_key.split(":");
+        const { channelId, guildId, userId } = parseStreamKey(d.stream_key);
 
         if (
           clientGuildId !== guildId ||
@@ -144,7 +149,7 @@ export class Streamer {
         streamConn.setSession(session_id);
       });
       this._gatewayEmitter.on("STREAM_SERVER_UPDATE", (d) => {
-        const [type, guildId, channelId, userId] = d.stream_key.split(":");
+        const { channelId, guildId, userId } = parseStreamKey(d.stream_key);
 
         if (
           clientGuildId !== guildId ||
@@ -156,6 +161,15 @@ export class Streamer {
         streamConn.setTokens(d.endpoint, d.token);
       });
     });
+  }
+
+  public async setStreamPreview(image: Buffer): Promise<void> {
+    if (!this.client.token) throw new Error("Please login :)");
+    if (!this.voiceConnection?.streamConnection?.guildId) return;
+    const data = `data:image/jpeg;base64,${image.toString("base64")}`;
+    const { guildId } = this.voiceConnection.streamConnection;
+    const server = await this.client.guilds.fetch(guildId);
+    await server.members.me?.voice.postPreview(data);
   }
 
   public stopStream(): void {
@@ -186,7 +200,7 @@ export class Streamer {
     if (!this.voiceConnection) return;
     const { guildId: guild_id, channelId: channel_id } = this.voiceConnection;
     this.sendOpcode(GatewayOpCodes.VOICE_STATE_UPDATE, {
-      guild_id,
+      guild_id: guild_id,
       channel_id,
       self_mute: false,
       self_deaf: true,
@@ -197,19 +211,23 @@ export class Streamer {
   public signalStream(): void {
     if (!this.voiceConnection) return;
     const {
+      type,
       guildId: guild_id,
       channelId: channel_id,
       botId: user_id,
     } = this.voiceConnection;
+
+    const streamKey = generateStreamKey(type, guild_id, channel_id, user_id);
+
     this.sendOpcode(GatewayOpCodes.STREAM_CREATE, {
-      type: "guild",
+      type,
       guild_id,
       channel_id,
       preferred_region: null,
     });
 
     this.sendOpcode(GatewayOpCodes.STREAM_SET_PAUSED, {
-      stream_key: `guild:${guild_id}:${channel_id}:${user_id}`,
+      stream_key: streamKey,
       paused: false,
     });
   }
@@ -217,12 +235,15 @@ export class Streamer {
   public signalStopStream(): void {
     if (!this.voiceConnection) return;
     const {
+      type,
       guildId: guild_id,
       channelId: channel_id,
       botId: user_id,
     } = this.voiceConnection;
+
+    const streamKey = generateStreamKey(type, guild_id, channel_id, user_id);
     this.sendOpcode(GatewayOpCodes.STREAM_DELETE, {
-      stream_key: `guild:${guild_id}:${channel_id}:${user_id}`,
+      stream_key: streamKey,
     });
   }
 
